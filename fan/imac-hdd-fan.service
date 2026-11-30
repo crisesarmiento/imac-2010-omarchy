@@ -1,0 +1,30 @@
+[Unit]
+Description=iMac11,2 HDD-bay fan control (SSD in place of the original HDD)
+ConditionPathExists=/sys/devices/platform/applesmc.768
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/imac-hdd-fand --config /etc/imac-hdd-fan.conf
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=always
+RestartSec=3
+Nice=-5
+
+# On stop the daemon writes pwm2_enable=2 (or fan2_manual=0 on the
+# legacy sysfs layout), which hands fan2 back to the SMC.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ReadWritePaths=-/sys/devices/platform/applesmc.768
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
