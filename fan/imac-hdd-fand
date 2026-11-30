@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""imac-hdd-fand — control only the HDD-bay fan on a mid-2010 iMac 21.5" (iMac11,2).
+
+The original HDD was replaced by a Kingston SSD, so the SMC's TH0O/TH1O
+sensors read a bogus ~9 °C and Apple's logic runs the HDD fan (fan2) at
+max. This daemon takes over fan2 only; the ODD and CPU fans stay with the
+SMC.
+
+Inspired by Carlos Cuevas' omarchy-oldmac-tricks (MIT License), rewritten
+for iMac11,2 and a single fan. This is not a copy of that daemon.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import glob
+import os
+import signal
+import sys
+import time
+
+# Built-in defaults for this machine (iMac11,2, Radeon HD 5670, SSD in HDD bay).
+# Thresholds are justified in the README and in imac-hdd-fan.conf.
+DEFAULT_BASELINE_RPM = 1800
+DEFAULT_FAILSAFE_RPM = 4500
+DEFAULT_FAN_INDEX = 2
+DEFAULT_INTERVAL = 5.0
+DEFAULT_SMOOTHING = 0.4
+DEFAULT_SPIKE_BYPASS = 8.0
+DEFAULT_HYSTERESIS = 3.0
+DEFAULT_RAMP_UP = 1000
+DEFAULT_RAMP_DOWN = 400
+DEFAULT_MIN_RPM = 1100
+DEFAULT_MAX_RPM = 6300
+DEFAULT_SOURCES = {
+    "ssd": (45.0, 68.0),
+    "psu": (68.0, 90.0),
+    "mem": (60.0, 82.0),
+    "ambient": (34.0, 44.0),
+}
+
+VALID_TEMP_MIN = 5.0
+VALID_TEMP_MAX = 125.0
+
+running = True
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def read_text(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path: str) -> int | None:
+    value = read_text(path)
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def valid_temp_c(millideg: int | None) -> float | None:
+    if millideg is None:
+        return None
+    c = millideg / 1000.0
+    if VALID_TEMP_MIN <= c <= VALID_TEMP_MAX:
+        return c
+    return None
+
+
+def demand(temp: float, low: float, high: float) -> float:
+    if high <= low:
+        return 0.0
+    if temp <= low:
+        return 0.0
+    if temp >= high:
+        return 1.0
+    return (temp - low) / (high - low)
+
+
+def curve_rpm(
+    temps: dict[str, float | None],
+    sources: dict[str, tuple[float, float]],
+    baseline: int,
+    max_rpm: int,
+    failsafe: int,
+) -> tuple[int, str, bool]:
+    """Return (target_rpm, driver, used_failsafe).
+
+    Uses the maximum demand among sources with a valid reading. If none
+    can be read, returns the failsafe speed.
+    """
+    best = 0.0
+    driver = "baseline"
+    any_valid = False
+    for name, (low, high) in sources.items():
+        t = temps.get(name)
+        if t is None:
+            continue
+        any_valid = True
+        d = demand(t, low, high)
+        if d > best:
+            best, driver = d, name
+    if not any_valid:
+        return int(failsafe), "failsafe", True
+    rpm = int(round(baseline + best * (max_rpm - baseline)))
+    rpm = max(baseline, min(max_rpm, rpm))
+    if best == 0.0:
+        driver = "baseline"
+    return rpm, driver, False
+
+
+def find_applesmc() -> str | None:
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if read_text(os.path.join(d, "name")) == "applesmc":
+            # Resolve the /sys/class/hwmon symlink so writes land under
+            # /sys/devices/platform/applesmc.768 (systemd ReadWritePaths).
+            return os.path.realpath(d)
+    return None
+
+
+class Fan2:
+    """HDD-bay fan only. Detects legacy (fan2_manual/output) and current
+    (pwm2_enable/fan2_target) applesmc sysfs layouts."""
+
+    def __init__(self, smc_dir: str, index: int, dry_run: bool):
+        self.smc_dir = smc_dir
+        self.index = index
+        self.dry_run = dry_run
+        base = os.path.join(smc_dir, "fan%d_" % index)
+        self.p_input = base + "input"
+        self.p_min = base + "min"
+        self.p_max = base + "max"
+        legacy_manual = base + "manual"
+        legacy_output = base + "output"
+        new_enable = os.path.join(smc_dir, "pwm%d_enable" % index)
+        new_target = base + "target"
+        if os.path.exists(legacy_manual) and os.path.exists(legacy_output):
+            self.p_enable = legacy_manual
+            self.p_target = legacy_output
+            self.v_manual, self.v_auto = "1", "0"
+            self.layout = "legacy"
+        elif os.path.exists(new_enable) and os.path.exists(new_target):
+            self.p_enable = new_enable
+            self.p_target = new_target
+            # Standard hwmon: 0 = off (dangerous), 1 = manual, 2 = auto.
+            # Never write 0 on this layout; that would stop the fan.
+            self.v_manual, self.v_auto = "1", "2"
+            self.layout = "hwmon"
+        else:
+            raise RuntimeError(
+                "applesmc fan%d attributes not found under %s" % (index, smc_dir)
+            )
+        self.min_rpm = read_int(self.p_min) or DEFAULT_MIN_RPM
+        self.max_rpm = read_int(self.p_max) or DEFAULT_MAX_RPM
+        self.last_written: int | None = None
+        self.last_write_at = 0.0
+
+    def refresh_limits(self) -> None:
+        mn = read_int(self.p_min)
+        mx = read_int(self.p_max)
+        if mn is not None:
+            self.min_rpm = mn
+        if mx is not None:
+            self.max_rpm = mx
+
+    def rpm(self) -> int | None:
+        return read_int(self.p_input)
+
+    def _write(self, path: str, value: str) -> bool:
+        if self.dry_run:
+            return True
+        try:
+            with open(path, "w") as f:
+                f.write(str(value))
+            return True
+        except OSError as e:
+            log("cannot write %s: %s" % (path, e))
+            return False
+
+    def set_rpm(self, rpm: int) -> bool:
+        """Re-assert manual mode every call (the SMC resets it after sleep)."""
+        ok = self._write(self.p_enable, self.v_manual)
+        rpm = max(self.min_rpm, min(self.max_rpm, int(rpm)))
+        now = time.monotonic()
+        if (
+            self.last_written is None
+            or abs(rpm - self.last_written) >= 25
+            or now - self.last_write_at > 60
+        ):
+            if self._write(self.p_target, str(rpm)):
+                self.last_written = rpm
+                self.last_write_at = now
+            else:
+                ok = False
+        return ok
+
+    def release(self) -> None:
+        """Hand fan2 back to the SMC. On the hwmon layout this is pwm2_enable=2,
+        not 0 (0 would disable the fan). On the legacy layout it is fan2_manual=0."""
+        self._write(self.p_enable, self.v_auto)
+        self.last_written = None
+
+
+class Sensors:
+    def __init__(self, injected: dict[str, float] | None = None):
+        self.injected = injected
+        self.smc_keys: dict[str, str] = {}
+        self.ssd_paths: list[str] = []
+        self._resolved_at = 0.0
+        if not injected:
+            self.resolve()
+
+    def resolve(self) -> None:
+        self._resolved_at = time.monotonic()
+        self.smc_keys = {}
+        self.ssd_paths = []
+        smc = find_applesmc()
+        if smc:
+            for label_path in glob.glob(os.path.join(smc, "temp*_label")):
+                key = read_text(label_path)
+                if key:
+                    self.smc_keys[key] = label_path[: -len("_label")] + "_input"
+        for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            if read_text(os.path.join(d, "name")) != "drivetemp":
+                continue
+            dev = os.path.realpath(os.path.join(d, "device"))
+            # Internal SATA only; skip USB enclosures.
+            if "/usb" in dev or "/ata" not in dev:
+                continue
+            self.ssd_paths.extend(glob.glob(os.path.join(d, "temp1_input")))
+
+    def _max_paths(self, paths: list[str]) -> float | None:
+        values = [v for v in (valid_temp_c(read_int(p)) for p in paths) if v is not None]
+        return max(values) if values else None
+
+    def _max_keys(self, pred) -> float | None:
+        paths = [p for k, p in self.smc_keys.items() if pred(k)]
+        return self._max_paths(paths)
+
+    def read(self) -> tuple[dict[str, float | None], bool]:
+        """Returns (temps, read_error). read_error is True on unexpected I/O
+        failure after paths were resolved, not merely because a source is absent."""
+        if self.injected is not None:
+            return dict(self.injected), False
+        try:
+            temps = {
+                "ssd": self._max_paths(self.ssd_paths),
+                "psu": self._max_keys(lambda k: k.startswith("Tp")),
+                "mem": self._max_keys(lambda k: k.startswith("Tm")),
+                "ambient": self._max_keys(lambda k: k == "TA0P"),
+            }
+            if temps["ambient"] is None:
+                temps["ambient"] = self._max_keys(lambda k: k.startswith("TA0"))
+            if time.monotonic() - self._resolved_at > 60 and temps["ssd"] is None:
+                self.resolve()
+            return temps, False
+        except OSError:
+            return {"ssd": None, "psu": None, "mem": None, "ambient": None}, True
+
+
+def load_config(path: str | None) -> tuple[dict, dict[str, tuple[float, float]]]:
+    general = {
+        "interval": DEFAULT_INTERVAL,
+        "smoothing": DEFAULT_SMOOTHING,
+        "spike_bypass": DEFAULT_SPIKE_BYPASS,
+        "hysteresis_temp": DEFAULT_HYSTERESIS,
+        "baseline_rpm": DEFAULT_BASELINE_RPM,
+        "failsafe_rpm": DEFAULT_FAILSAFE_RPM,
+        "fan_index": DEFAULT_FAN_INDEX,
+        "ramp_up_rpm": DEFAULT_RAMP_UP,
+        "ramp_down_rpm": DEFAULT_RAMP_DOWN,
+        "min_rpm": DEFAULT_MIN_RPM,
+        "max_rpm": DEFAULT_MAX_RPM,
+    }
+    sources = dict(DEFAULT_SOURCES)
+    if not path or not os.path.exists(path):
+        return general, sources
+    cfg = configparser.ConfigParser()
+    try:
+        cfg.read(path)
+    except configparser.Error as e:
+        log("config %s unreadable, using defaults: %s" % (path, e))
+        return general, sources
+    if cfg.has_section("general"):
+        g = cfg["general"]
+        for key, typ in (
+            ("interval", float),
+            ("smoothing", float),
+            ("spike_bypass", float),
+            ("hysteresis_temp", float),
+            ("baseline_rpm", int),
+            ("failsafe_rpm", int),
+            ("fan_index", int),
+            ("ramp_up_rpm", int),
+            ("ramp_down_rpm", int),
+            ("min_rpm", int),
+            ("max_rpm", int),
+        ):
+            if key in g and g[key].strip() != "":
+                general[key] = typ(g[key])
+    if cfg.has_section("sources"):
+        for name in ("ssd", "psu", "mem", "ambient"):
+            raw = cfg["sources"].get(name, "").strip()
+            if not raw:
+                continue
+            try:
+                low, high = [float(p.strip()) for p in raw.split(":", 1)]
+            except ValueError:
+                log("ignoring malformed source %s=%r" % (name, raw))
+                continue
+            if high <= low:
+                log("ignoring invalid source %s=%r (high must be > low)" % (name, raw))
+                continue
+            sources[name] = (low, high)
+    general["smoothing"] = min(1.0, max(0.05, general["smoothing"]))
+    general["interval"] = max(1.0, general["interval"])
+    return general, sources
+
+
+def parse_temps(text: str) -> dict[str, float | None]:
+    out: dict[str, float | None] = {"ssd": None, "psu": None, "mem": None, "ambient": None}
+    if not text:
+        return out
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise SystemExit("bad --temps item %r (expected name=value)" % item)
+        name, value = item.split("=", 1)
+        name = name.strip()
+        if name not in out:
+            raise SystemExit("unknown sensor in --temps: %s" % name)
+        if value.strip().lower() in ("", "none", "-"):
+            out[name] = None
+            continue
+        out[name] = float(value)
+    return out
+
+
+class Controller:
+    def __init__(self, args):
+        self.args = args
+        self.general, self.sources = load_config(args.config)
+        self.smoothed: dict[str, float | None] = {}
+        self.latched: dict[str, float | None] = {}
+        self.commanded: int | None = None
+        injected = parse_temps(args.temps) if args.temps else None
+        if injected is not None and all(v is None for v in injected.values()) and args.temps:
+            # Explicit --temps with all none still counts as injected (failsafe test).
+            pass
+        self.sensors = Sensors(injected)
+        self.fan: Fan2 | None = None
+        smc = find_applesmc()
+        if smc:
+            self.fan = Fan2(smc, int(self.general["fan_index"]), args.dry_run)
+        elif not args.dry_run:
+            raise SystemExit("applesmc not found under /sys/class/hwmon (match name=applesmc)")
+
+    def _limits(self) -> tuple[int, int]:
+        if self.fan:
+            self.fan.refresh_limits()
+            return self.fan.min_rpm, self.fan.max_rpm
+        return int(self.general["min_rpm"]), int(self.general["max_rpm"])
+
+    def _smooth(self, raw: dict[str, float | None]) -> dict[str, float | None]:
+        alpha = self.general["smoothing"]
+        bypass = self.general["spike_bypass"]
+        out: dict[str, float | None] = {}
+        for name, value in raw.items():
+            prev = self.smoothed.get(name)
+            if value is None:
+                out[name] = None
+            elif prev is None or value > prev + bypass:
+                out[name] = value
+            else:
+                out[name] = prev + alpha * (value - prev)
+        self.smoothed = out
+        return out
+
+    def _latch(self, temps: dict[str, float | None]) -> dict[str, float | None]:
+        hyst = self.general["hysteresis_temp"]
+        out: dict[str, float | None] = {}
+        for name, value in temps.items():
+            held = self.latched.get(name)
+            if value is None:
+                out[name] = None
+            elif held is None or value >= held:
+                out[name] = value
+            else:
+                out[name] = min(held, value + hyst)
+        self.latched = out
+        return out
+
+    def _ease(self, target: int, failsafe: bool) -> int:
+        if failsafe or self.commanded is None:
+            return target
+        current = self.commanded
+        if target > current:
+            return min(target, current + int(self.general["ramp_up_rpm"]))
+        if target < current:
+            return max(target, current - int(self.general["ramp_down_rpm"]))
+        return target
+
+    def tick(self) -> dict:
+        min_rpm, max_rpm = self._limits()
+        baseline = max(min_rpm, int(self.general["baseline_rpm"]))
+        failsafe_rpm = min(max_rpm, max(baseline, int(self.general["failsafe_rpm"])))
+        try:
+            raw, read_error = self.sensors.read()
+        except Exception as e:
+            log("sensor read failed: %r — failsafe %d rpm" % (e, failsafe_rpm))
+            raw, read_error = (
+                {"ssd": None, "psu": None, "mem": None, "ambient": None},
+                True,
+            )
+
+        if read_error:
+            target, driver, used_failsafe = failsafe_rpm, "failsafe", True
+            used = raw
+        else:
+            used = self._latch(self._smooth(raw))
+            target, driver, used_failsafe = curve_rpm(
+                used, self.sources, baseline, max_rpm, failsafe_rpm
+            )
+
+        commanded = self._ease(target, used_failsafe)
+        if self.fan:
+            write_ok = self.fan.set_rpm(commanded)
+            if not write_ok and not self.args.dry_run:
+                log("write failed — retrying failsafe %d rpm" % failsafe_rpm)
+                self.fan.set_rpm(failsafe_rpm)
+                commanded = failsafe_rpm
+                driver = "failsafe"
+                used_failsafe = True
+
+        self.commanded = commanded
+        state = {
+            "target_rpm": target,
+            "commanded_rpm": commanded,
+            "driver": driver,
+            "failsafe": used_failsafe,
+            "ssd": raw.get("ssd"),
+            "psu": raw.get("psu"),
+            "mem": raw.get("mem"),
+            "ambient": raw.get("ambient"),
+            "fan2_input": self.fan.rpm() if self.fan else None,
+            "min_rpm": min_rpm,
+            "max_rpm": max_rpm,
+            "layout": self.fan.layout if self.fan else "dry-run-defaults",
+        }
+        return state
+
+    def shutdown(self) -> None:
+        if self.fan:
+            log("releasing fan2 to the SMC")
+            self.fan.release()
+
+
+def format_state(state: dict) -> str:
+    def fmt(v):
+        if v is None:
+            return "none"
+        if isinstance(v, float):
+            return "%.1f" % v
+        return str(v)
+
+    return (
+        "target_rpm=%d commanded_rpm=%d driver=%s failsafe=%s "
+        "ssd=%s psu=%s mem=%s ambient=%s fan2_input=%s layout=%s"
+        % (
+            state["target_rpm"],
+            state["commanded_rpm"],
+            state["driver"],
+            state["failsafe"],
+            fmt(state["ssd"]),
+            fmt(state["psu"]),
+            fmt(state["mem"]),
+            fmt(state["ambient"]),
+            fmt(state["fan2_input"]),
+            state["layout"],
+        )
+    )
+
+
+def self_test() -> int:
+    """Pure curve checks; no sysfs writes."""
+    sources = dict(DEFAULT_SOURCES)
+    baseline, max_rpm, failsafe = 1800, 6300, 4500
+    cases = [
+        ({"ssd": 36, "psu": 63.5, "mem": 53.3, "ambient": 30}, 1800, "baseline", False),
+        ({"ssd": 45, "psu": 63.5, "mem": 53.3, "ambient": 30}, 1800, "baseline", False),
+        ({"ssd": 68, "psu": 63.5, "mem": 53.3, "ambient": 30}, 6300, "ssd", False),
+        ({"ssd": 56.5, "psu": 63.5, "mem": 53.3, "ambient": 30}, 4050, "ssd", False),
+        ({"ssd": 36, "psu": 79, "mem": 53.3, "ambient": 30}, 4050, "psu", False),
+        ({"ssd": 36, "psu": 90, "mem": 53.3, "ambient": 30}, 6300, "psu", False),
+        ({"ssd": 36, "psu": 63.5, "mem": 71, "ambient": 30}, 4050, "mem", False),
+        ({"ssd": 36, "psu": 63.5, "mem": 53.3, "ambient": 39}, 4050, "ambient", False),
+        ({"ssd": None, "psu": None, "mem": None, "ambient": None}, 4500, "failsafe", True),
+        # Cooler sensors ignored; hottest demand wins.
+        ({"ssd": 56.5, "psu": 79, "mem": 53.3, "ambient": 30}, 4050, "ssd", False),
+    ]
+    failed = 0
+    for temps, expect_rpm, expect_driver, expect_fail in cases:
+        rpm, driver, fs = curve_rpm(temps, sources, baseline, max_rpm, failsafe)
+        ok = rpm == expect_rpm and driver == expect_driver and fs == expect_fail
+        status = "ok" if ok else "FAIL"
+        print(
+            "%s temps=%s -> rpm=%d driver=%s failsafe=%s (expected %d %s %s)"
+            % (status, temps, rpm, driver, fs, expect_rpm, expect_driver, expect_fail)
+        )
+        if not ok:
+            failed += 1
+    return 1 if failed else 0
+
+
+def main() -> int:
+    global running
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", default="/etc/imac-hdd-fan.conf")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="compute and print the target rpm; never write to sysfs",
+    )
+    parser.add_argument("--once", action="store_true", help="run a single tick and exit")
+    parser.add_argument(
+        "--temps",
+        default="",
+        help="fake sensor values for tests, e.g. ssd=36,psu=63.5,mem=53,ambient=30",
+    )
+    parser.add_argument("--self-test", action="store_true", help="run built-in curve checks")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return self_test()
+
+    if args.temps and not args.dry_run:
+        raise SystemExit("--temps requires --dry-run (refusing to write injected values to the fans)")
+
+    # A missing default config is fine (built-in defaults).
+    if args.config != "/etc/imac-hdd-fan.conf" and not os.path.exists(args.config):
+        raise SystemExit("config not found: %s" % args.config)
+
+    ctl = Controller(args)
+
+    def stop(_signum, _frame):
+        global running
+        running = False
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    if args.once or args.temps:
+        try:
+            state = ctl.tick()
+            print(format_state(state), flush=True)
+            return 0
+        finally:
+            if not args.dry_run:
+                ctl.shutdown()
+
+    log(
+        "controlling fan%d only (%s layout); baseline %d rpm, failsafe %d rpm"
+        % (
+            int(ctl.general["fan_index"]),
+            ctl.fan.layout if ctl.fan else "n/a",
+            int(ctl.general["baseline_rpm"]),
+            int(ctl.general["failsafe_rpm"]),
+        )
+    )
+    try:
+        while running:
+            try:
+                state = ctl.tick()
+                key = (state["commanded_rpm"], state["driver"], state["failsafe"])
+                if args.dry_run:
+                    print(format_state(state), flush=True)
+                elif state["failsafe"] or key != getattr(ctl, "_last_log_key", None):
+                    log(format_state(state))
+                    ctl._last_log_key = key
+            except Exception as e:
+                log("tick failed: %r — failsafe" % (e,))
+                if ctl.fan:
+                    try:
+                        ctl.fan.set_rpm(int(ctl.general["failsafe_rpm"]))
+                    except Exception:
+                        pass
+            deadline = time.monotonic() + ctl.general["interval"]
+            while running and time.monotonic() < deadline:
+                time.sleep(0.25)
+    finally:
+        ctl.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
