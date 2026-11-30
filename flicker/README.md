@@ -26,7 +26,7 @@ Status: **open**. No confirmed root cause. A workaround is being tested (see bel
 
 On 2026-11-29, `--disable-gpu-compositing` was added as a new line to `~/.config/chromium-flags.conf`. It is still active. Whether it helps on this machine is **pending confirmation**.
 
-What it does: Chromium stops compositing page layers on the GPU and composites them in software on the CPU. WebGL and other GPU features can still work. On pre-GCN GPUs on `radeon`, this avoids the GPU compositing path that #13760 reports as producing artifacts. The cost is more CPU use, which can show up as choppier scrolling or video on the i3-550.
+What it does: Chromium stops compositing page layers on the GPU and composites them in software on the CPU. On pre-GCN GPUs on `radeon`, this avoids the GPU compositing path that #13760 reports as producing artifacts. The cost is more CPU use, which can show up as choppier scrolling or video on the i3-550.
 
 To revert it, delete the `--disable-gpu-compositing` line from `~/.config/chromium-flags.conf` and restart Chromium. Leave the other lines as they are.
 
